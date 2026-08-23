@@ -41,7 +41,7 @@ function originFrom(request) {
   return host ? `${proto}://${host}` : `https://${env('VERCEL_URL')}`;
 }
 
-async function runDailyPipeline(origin) {
+async function runPipeline(origin, tanggal, mode = 'normal') {
   const secret = env('CRON_SECRET');
   const headers = { 'content-type': 'application/json', 'cache-control': 'no-cache' };
   if (secret) headers.authorization = `Bearer ${secret}`;
@@ -95,8 +95,9 @@ export async function POST(request) {
     if (allowedChatId && String(chatId) !== String(allowedChatId)) return Response.json({ ok: true, ignored: true });
 
     const command = text.split(/\s+/)[0].toLowerCase().split('@')[0];
+    const isTest = command === '/test_progress' || command === '/testprogres' || command === '/test-progress';
 
-    if (command === '/hari_ini' || command === 'hari_ini') {
+    if (command === '/hari_ini' || command === 'hari_ini' || isTest) {
       const databaseUrl = env('DATABASE_URL');
       if (!databaseUrl) throw new Error('DATABASE_URL belum tersedia.');
       const sql = neon(databaseUrl);
@@ -111,21 +112,18 @@ export async function POST(request) {
       `;
       const run = existing[0];
 
-      if (run?.status === 'running') {
+      // /hari_ini menjaga idempotensi berdasarkan tanggal.
+      if (!isTest && run?.status === 'running') {
         const updatedAt = new Date(run.updated_at).getTime();
         const ageMinutes = Number.isFinite(updatedAt) ? (Date.now() - updatedAt) / 60000 : Infinity;
-
         if (ageMinutes < STALE_LOCK_MINUTES) {
           await sendMessage(chatId, `⏳ Generate ${tanggal} masih berjalan (${Math.max(0, Math.round(ageMinutes * 10) / 10)} menit).\nTidak menjalankan pipeline baru.`);
           return Response.json({ ok: true, command: '/hari_ini', tanggal, action: 'already_running' });
         }
-
-        // Lock lama dari proses yang terputus tidak boleh memblokir manual run selamanya.
-        // Daily pipeline juga melakukan recovery terhadap stale lock sebelum mulai.
         await sendMessage(chatId, `♻️ Lock generate ${tanggal} sudah stale (${Math.round(ageMinutes)} menit).\nMemulihkan dan menjalankan pipeline baru...`);
       }
 
-      if (run?.status === 'success') {
+      if (!isTest && run?.status === 'success') {
         after(async () => {
           try { await resendStoredRun(origin, chatId, tanggal, run); }
           catch (error) {
@@ -136,22 +134,28 @@ export async function POST(request) {
         return Response.json({ ok: true, command: '/hari_ini', tanggal, action: 'resend_existing' });
       }
 
-      await sendMessage(chatId, `🔄 Generate hari ini dimulai.\n📅 ${tanggal}\nPipeline dijalankan sekarang...`);
+      if (isTest) {
+        await sendMessage(chatId, `🧪 TEST PROGRES ${tanggal} dimulai.\nDatabase progres tetap dibaca.\nRun lama tidak menjadi penghalang.\nPipeline yang sama dijalankan ulang untuk pengujian...`);
+      } else {
+        await sendMessage(chatId, `🔄 Generate hari ini dimulai.\n📅 ${tanggal}\nPipeline dijalankan sekarang...`);
+      }
+
       after(async () => {
         try {
-          const result = await runDailyPipeline(origin);
+          const result = await runPipeline(origin, tanggal, isTest ? 'test_progress' : 'normal');
           if (result?.status === 'running') throw new Error(result?.reason || 'Pipeline masih berjalan.');
           if (result?.status !== 'success') throw new Error(result?.reason || 'Pipeline gagal.');
           const summary = result?.summary || {};
+          const prefix = isTest ? '🧪 TEST PROGRES' : '✅ Generate';
           try {
-            await sendMessage(chatId, `✅ Generate ${tanggal} selesai.\n📚 Task: ${summary.tasks ?? 0}\n📄 Dokumen: ${summary.documents_generated ?? 0}\n📤 Terkirim: ${summary.documents_sent ?? 0}`);
+            await sendMessage(chatId, `${prefix} ${tanggal} selesai.\n📚 Task: ${summary.tasks ?? 0}\n📄 Dokumen: ${summary.documents_generated ?? 0}\n📤 Terkirim: ${summary.documents_sent ?? 0}`);
           } catch {}
         } catch (error) {
-          console.error('Manual pipeline error:', error);
-          try { await sendMessage(chatId, `❌ Generate hari ini ${tanggal} gagal:\n${error instanceof Error ? error.message : 'error'}`); } catch {}
+          console.error(`${isTest ? 'Test progress' : 'Manual pipeline'} error:`, error);
+          try { await sendMessage(chatId, `❌ ${isTest ? 'Test progres' : 'Generate hari ini'} ${tanggal} gagal:\n${error instanceof Error ? error.message : 'error'}`); } catch {}
         }
       });
-      return Response.json({ ok: true, command: '/hari_ini', tanggal, action: 'generate' });
+      return Response.json({ ok: true, command: isTest ? '/test_progress' : '/hari_ini', tanggal, action: isTest ? 'test_generate' : 'generate' });
     }
 
     if (command !== '/jadwal') return Response.json({ ok: true, ignored: true });
