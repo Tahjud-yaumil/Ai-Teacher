@@ -2,8 +2,11 @@ import { neon } from '@neondatabase/serverless';
 
 export const runtime = 'nodejs';
 
-const BASELINE_SUBBAB = 3;
-const BASELINE_MEETING = BASELINE_SUBBAB - 1;
+// YaumiTeach sekarang memulai histori generasi pada Bab 2.
+// Bab 1 dianggap sudah selesai sebelum sistem dipakai.
+const BASELINE_BAB = 2;
+const BASELINE_SUBBAB = 1;
+const BASELINE_MEETING = 2;
 
 function getSql() {
   if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL belum tersedia.');
@@ -12,7 +15,7 @@ function getSql() {
 function json(data, status = 200) { return Response.json(data, { status }); }
 function nextTeachingMeeting(row) {
   const last = Number(row?.pertemuan_terakhir || 0);
-  return Math.max(BASELINE_SUBBAB, last + 1);
+  return Math.max(BASELINE_MEETING + 1, last + 1);
 }
 function payload(task, row, meeting, progressStatus, extra = {}) {
   return {
@@ -21,6 +24,7 @@ function payload(task, row, meeting, progressStatus, extra = {}) {
     mapel: task.mapel,
     kelas: task.kelas,
     pertemuan_berikutnya: meeting,
+    target_bab: `Bab ${BASELINE_BAB}`,
     target_subbab: `Subab ${BASELINE_SUBBAB}`,
     progress_status: progressStatus,
     bab_sebelumnya: row?.bab_terakhir || '',
@@ -58,7 +62,7 @@ export async function POST(request) {
     for (const task of tasks) {
       if (task.status === 'progress_ready' && task.pertemuan_berikutnya !== null) {
         const currentMeeting = Number(task.pertemuan_berikutnya || 0);
-        const normalizedMeeting = Math.max(BASELINE_SUBBAB, currentMeeting);
+        const normalizedMeeting = Math.max(BASELINE_MEETING + 1, currentMeeting);
         if (normalizedMeeting !== currentMeeting) {
           await sql`UPDATE tasks SET pertemuan_berikutnya=${normalizedMeeting}, progress_status='existing', status='progress_ready', updated_at=NOW() WHERE task_id=${task.task_id}`;
         }
@@ -68,7 +72,7 @@ export async function POST(request) {
 
       if (task.jenis_kegiatan === 'Tugas Tambahan' || task.mapel === 'Guru Piket') {
         await sql`UPDATE tasks SET progress_status='not_required', status='progress_ready', updated_at=NOW() WHERE task_id=${task.task_id}`;
-        results.push({ task_id: task.task_id, progress_status: 'not_required', pertemuan_berikutnya: null, target_subbab: null, sekolah: task.sekolah, mapel: task.mapel, kelas: task.kelas, catatan: 'Guru Piket tidak membutuhkan progres pembelajaran.' });
+        results.push({ task_id: task.task_id, progress_status: 'not_required', pertemuan_berikutnya: null, target_bab: null, target_subbab: null, sekolah: task.sekolah, mapel: task.mapel, kelas: task.kelas, catatan: 'Guru Piket tidak membutuhkan progres pembelajaran.' });
         continue;
       }
 
@@ -76,25 +80,22 @@ export async function POST(request) {
       const previous = await sql`SELECT * FROM progress WHERE sekolah=${task.sekolah} AND mapel=${task.mapel} AND kelas=${task.jenis_kegiatan === 'Ekstrakurikuler' ? '-' : kelas} LIMIT 1`;
       let row = previous[0] || null;
 
-      // Pengajaran sudah berjalan sebelum pipeline ini dipasang. Untuk akun/progres
-      // yang masih menyimpan pertemuan 0/1, persist baseline agar Content Generator
-      // yang membaca tabel progress juga mendapatkan pertemuan berikutnya yang benar.
+      // Baseline: materi sebelum YaumiTeach sudah berjalan sampai akhir Bab 1.
+      // Pertemuan 1-2 tidak boleh reaparecer sebagai materi baru.
       if (row) {
         const lastMeeting = Number(row.pertemuan_terakhir || 0);
         if (lastMeeting < BASELINE_MEETING) {
           await sql`
             UPDATE progress
             SET pertemuan_terakhir=${BASELINE_MEETING},
-                subbab_terakhir=CASE
-                  WHEN COALESCE(subbab_terakhir, '') = '' THEN ${`Subab ${BASELINE_MEETING}`}
-                  ELSE subbab_terakhir
-                END,
+                bab_terakhir=${`Bab ${BASELINE_BAB}`},
+                subbab_terakhir=${`Subab ${BASELINE_BAB}`},
                 updated_at=NOW()
             WHERE sekolah=${task.sekolah}
               AND mapel=${task.mapel}
               AND kelas=${task.jenis_kegiatan === 'Ekstrakurikuler' ? '-' : kelas}
           `;
-          row = { ...row, pertemuan_terakhir: BASELINE_MEETING, subbab_terakhir: row.subbab_terakhir || `Subab ${BASELINE_MEETING}` };
+          row = { ...row, pertemuan_terakhir: BASELINE_MEETING, bab_terakhir: `Bab ${BASELINE_BAB}`, subbab_terakhir: `Subab ${BASELINE_BAB}` };
         }
       }
 
@@ -105,7 +106,7 @@ export async function POST(request) {
       results.push(payload(task, row, nextMeeting, progressStatus));
     }
 
-    return json({ agent: 'progress_manager', status: 'success', tanggal: tanggal || tasks[0]?.tanggal, tasks: results, baseline_subbab: BASELINE_SUBBAB });
+    return json({ agent: 'progress_manager', status: 'success', tanggal: tanggal || tasks[0]?.tanggal, tasks: results, baseline_bab: BASELINE_BAB, baseline_subbab: BASELINE_SUBBAB, baseline_meeting: BASELINE_MEETING });
   } catch (error) {
     console.error('Progress Manager error:', error);
     return json({ agent: 'progress_manager', status: 'error', reason: error instanceof Error ? error.message : 'Unknown error' }, 500);
@@ -120,7 +121,7 @@ export async function GET(request) {
     const rows = tanggal
       ? await sql`SELECT t.task_id,t.tanggal,t.sekolah,t.mapel,t.kelas,t.pertemuan_berikutnya,t.progress_status,t.status,p.bab_terakhir,p.subbab_terakhir,p.halaman_akhir,p.materi_terakhir,p.tanggal_terakhir,p.status AS progress_status_sheet FROM tasks t LEFT JOIN progress p ON p.sekolah=t.sekolah AND p.mapel=t.mapel AND p.kelas=t.kelas WHERE t.tanggal=${tanggal} ORDER BY t.jam_mulai NULLS LAST,t.task_id`
       : await sql`SELECT * FROM progress ORDER BY sekolah,mapel,kelas`;
-    return json({ agent: 'progress_manager', status: 'success', tanggal, data: rows, baseline_subbab: BASELINE_SUBBAB });
+    return json({ agent: 'progress_manager', status: 'success', tanggal, data: rows, baseline_bab: BASELINE_BAB, baseline_subbab: BASELINE_SUBBAB, baseline_meeting: BASELINE_MEETING });
   } catch (error) {
     return json({ agent: 'progress_manager', status: 'error', reason: error instanceof Error ? error.message : 'Unknown error' }, 500);
   }
